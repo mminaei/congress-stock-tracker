@@ -55,23 +55,55 @@ USER_AGENT = "politician-stock-tracker/1.0 (personal use)"
 
 # ---------------------------------------------------------------- API ---
 
+def _fetch_json_urllib(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                               "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_json_curl(url: str) -> dict:
+    """Fallback transport. The data host's CDN intermittently cuts
+    Python-urllib transfers mid-body (IncompleteRead at random offsets,
+    verified 2026-11-30) while curl transfers complete reliably, so
+    api_get falls back to the curl binary when one is installed."""
+    import subprocess
+    out = subprocess.run(
+        ["curl", "-fsS", "--max-time", "30",
+         "-H", f"User-Agent: {USER_AGENT}",
+         "-H", "Accept: application/json", url],
+        capture_output=True, text=True, timeout=40)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl fallback failed: {out.stderr.strip()}")
+    return json.loads(out.stdout)
+
+
 def api_get(path: str, **params) -> dict:
     params = {k: v for k, v in params.items() if v is not None}
     url = f"{API_BASE}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
-                                               "Accept": "application/json"})
+    last_err = None
+    for attempt in range(2):
+        try:
+            return _fetch_json_urllib(url)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                sys.exit("Rate limited by the free API (keyless: "
+                         "~30 req/day). Wait, or get a free Bargo key "
+                         "to raise the limit.")
+            sys.exit(f"API error {e.code} for {url}: {e.reason}")
+        except Exception as e:  # IncompleteRead, URLError, bad JSON, ...
+            last_err = e
+            time.sleep(0.7 * (attempt + 1))
+    # urllib kept failing (see _fetch_json_curl): try curl before dying.
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 429:
-            sys.exit("Rate limited by the free API (keyless: ~30 req/day). "
-                     "Wait, or get a free Bargo key to raise the limit.")
-        sys.exit(f"API error {e.code} for {url}: {e.reason}")
-    except urllib.error.URLError as e:
-        sys.exit(f"Network error reaching the API: {e.reason}")
+        return _fetch_json_curl(url)
+    except FileNotFoundError:
+        pass  # no curl installed; report the urllib error below
+    except Exception as e:
+        last_err = e
+    sys.exit(f"Network error reaching the API after retries: {last_err}")
 
 
 def fetch_trades(ticker=None, member=None, chamber=None, type_=None,
