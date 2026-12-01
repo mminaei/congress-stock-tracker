@@ -54,7 +54,10 @@ python3 telegram_bot.py
 
 4. Open your bot in Telegram and send /start.
 
-Bot commands:
+Bot commands. Commands that need input can be tapped on their own:
+the bot asks, and you just type the name, ticker or amount as a
+normal message (the typed-out form in the table works too). /cancel
+stops a prompt.
 
 | Command | What it does |
 | --- | --- |
@@ -67,6 +70,7 @@ Bot commands:
 | /watchlist | Show your watchlist and alert status |
 | /alerts on or off | Automatic alerts on new matching disclosures |
 | /minamount 50000 | Only alert on trades at or above this size |
+| /cancel | Cancel the current prompt |
 
 Each chat gets its own watchlist, saved in bot_state.json. The bot
 checks for new disclosures every 6 hours by default (set

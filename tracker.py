@@ -262,12 +262,21 @@ def cmd_ticker(args):
         write_csv(trades, args.csv)
 
 
+def member_matches(needle: str, m: dict) -> bool:
+    """Match a typed name against a members-list entry. The list calls
+    him 'Ro Khanna' while users type 'Rohit Khanna' (slug
+    rohit-khanna), so compare word by word over name + slug words."""
+    words = (m["member"].lower().replace("-", " ") + " " +
+             m.get("member_slug", "").replace("-", " ")).split()
+    toks = needle.lower().replace("-", " ").split()
+    return bool(toks) and all(
+        any(tok in w or w in tok for w in words) for tok in toks)
+
+
 def cmd_member(args):
     data = api_get("/members")
-    needle = args.name.lower()
     matches = [m for m in data.get("members", [])
-               if needle in m["member"].lower()
-               or needle == m.get("member_slug", "")]
+               if member_matches(args.name, m)]
     if not matches:
         sys.exit(f"No member matching '{args.name}' in the last ~3 months. "
                  "Try: python3 tracker.py members")

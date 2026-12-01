@@ -81,7 +81,27 @@ HELP = """<b>Congress Trade Tracker</b>
 /minamount 50000 - only alert on big trades (0 = all)
 
 Filings lag trades up to 45 days by law (median ~14d).
-Amounts are disclosed ranges. Data: Bargo / official STOCK Act filings."""
+Amounts are disclosed ranges. Data: Bargo / official STOCK Act filings.
+
+Tip: tap a command and I will ask what you need, just type the
+name, ticker or amount as a normal message. /cancel stops a prompt."""
+
+
+# Commands that need input ask for it and wait for the next message
+# (tap-then-type), instead of requiring it on the command line.
+PROMPTS = {
+    "/ticker": "Which stock? Send a ticker symbol, like NVDA.\n"
+               "(or /cancel)",
+    "/member": "Which politician? Send a name, like Pelosi or "
+               "Ro Khanna.\n(or /cancel)",
+    "/watch": "What should I watch? Send a ticker like NVDA, or a "
+              "politician's name like Pelosi.\n(or /cancel)",
+    "/unwatch": "Remove what? Send a ticker or a politician's name "
+                "from your watchlist.\n(or /cancel)",
+    "/alerts": "Alerts on or off? Send: on or off.\n(or /cancel)",
+    "/minamount": "Minimum alert amount in dollars? Send a number, "
+                  "like 50000 (0 = all trades).\n(or /cancel)",
+}
 
 
 # ------------------------------------------------------------- telegram ---
@@ -155,7 +175,8 @@ def save_state(state: dict) -> None:
 
 def chat_cfg(state: dict, chat_id) -> dict:
     return state["chats"].setdefault(str(chat_id), {
-        "tickers": [], "members": [], "alerts": False, "min_amount": 0})
+        "tickers": [], "members": [], "alerts": False, "min_amount": 0,
+        "pending": None})
 
 
 # ------------------------------------------------------------- formatting -
@@ -198,12 +219,39 @@ def matches(t: dict, cfg: dict) -> bool:
 # -------------------------------------------------------------- commands --
 
 def handle(state: dict, chat_id, text: str) -> None:
-    parts = text.strip().split()
-    if not parts:
+    text = text.strip()
+    if not text:
         return
-    cmd = parts[0].lower().split("@")[0]
-    arg = " ".join(parts[1:]).strip()
     cfg = chat_cfg(state, chat_id)
+
+    if text.startswith("/"):
+        parts = text.split()
+        cmd = parts[0].lower().split("@")[0]
+        arg = " ".join(parts[1:]).strip()
+        if cmd == "/cancel":
+            had = cfg.get("pending")
+            cfg["pending"] = None
+            send(chat_id, "Cancelled." if had else
+                 "Nothing to cancel.")
+            with _lock:
+                save_state(state)
+            return
+        if cmd in PROMPTS and not arg:
+            # Tap-then-type: ask, and run the command on the reply.
+            cfg["pending"] = cmd
+            send(chat_id, PROMPTS[cmd])
+            with _lock:
+                save_state(state)
+            return
+        cfg["pending"] = None
+    elif cfg.get("pending"):
+        # The user's answer to a command's prompt.
+        cmd, arg = cfg["pending"], text
+        cfg["pending"] = None
+    else:
+        send(chat_id, "Pick a command to start: /latest, /ticker, "
+                      "/member, /watchlist. /help lists everything.")
+        return
 
     try:
         if cmd in ("/start", "/help"):
@@ -227,18 +275,23 @@ def handle(state: dict, chat_id, text: str) -> None:
             if not arg:
                 send(chat_id, "Usage: /member pelosi")
             else:
-                needle = arg.lower()
                 data = tracker.api_get("/members")
                 hits = [m for m in data.get("members", [])
-                        if needle in m["member"].lower()
-                        or needle == m.get("member_slug", "")]
+                        if tracker.member_matches(arg, m)]
                 if not hits:
                     send(chat_id, f"No member matching '{esc(arg)}' traded "
                                   "in the last ~3 months. Try /members")
                 for m in hits[:3]:
                     detail = tracker.api_get(f"/members/{m['member_slug']}")
+                    # Detail rows call buys "purchase"; the /trades
+                    # normalizer in tracker.fetch_trades does not run
+                    # on this path, so normalize here for fmt_trades.
+                    trades = [dict(t, type={"purchase": "buy",
+                                             "sale": "sell"}.get(
+                        t.get("type"), t.get("type")))
+                        for t in detail.get("trades", [])[:10]]
                     send(chat_id, fmt_trades(
-                        detail.get("trades", [])[:10],
+                        trades,
                         f"{m['member']} ({m['chamber']}, {m.get('state','')})"
                         f" - {m['trades']} trades, {m['buys']} buy / "
                         f"{m['sells']} sell"))
@@ -372,14 +425,15 @@ def main() -> None:
     tg("setMyCommands", commands=[
         {"command": c, "description": d} for c, d in [
             ("latest", "Newest disclosed trades"),
-            ("ticker", "Trades in one stock, e.g. /ticker NVDA"),
-            ("member", "One politician's trades, e.g. /member pelosi"),
+            ("ticker", "Trades in one stock: tap, then type a symbol"),
+            ("member", "One politician's trades: tap, then type a name"),
             ("members", "Most active members"),
             ("watch", "Watch a ticker or politician"),
             ("unwatch", "Remove from watchlist"),
             ("watchlist", "Show your watchlist"),
             ("alerts", "Turn new-trade alerts on/off"),
             ("minamount", "Only alert on trades >= this $"),
+            ("cancel", "Cancel the current prompt"),
             ("help", "Help")]])
     state = load_state()
     threading.Thread(target=alert_loop, args=(state,), daemon=True).start()
