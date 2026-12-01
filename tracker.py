@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""
+Politician Stock Trade Tracker
+==============================
+Tracks U.S. House + Senate trades disclosed under the STOCK Act.
+
+Data source (free, no API key):
+  Bargo Congress API - https://www.bargo.ai/free-apis/congress/v1
+  Derived from official House Clerk Financial Disclosure reports and
+  Senate eFD Periodic Transaction Reports. Rolling last ~3 months.
+  Keyless fair use: ~30 requests / 100 rows per day per IP.
+  Attribution required if you republish: credit Bargo / link back.
+
+Important reality check:
+  STOCK Act filings lag the trade by up to 45 days by law.
+  This is a disclosure tracker, not a real-time tape.
+  Amounts are disclosed ranges ($1,001 - $15,000, etc.), not exact sizes.
+
+No third-party packages needed - Python 3.10+ standard library only.
+
+Usage:
+  python3 tracker.py latest                 # newest disclosed trades
+  python3 tracker.py latest --limit 20 --chamber senate
+  python3 tracker.py ticker NVDA            # all recent trades in NVDA
+  python3 tracker.py ticker NVDA --type buy
+  python3 tracker.py member --name pelosi   # slug or part of a name
+  python3 tracker.py members                # most active members (3 mo)
+  python3 tracker.py latest --min-amount 50000 --csv trades.csv
+  python3 tracker.py watch                  # poll, alert only on NEW trades
+  python3 tracker.py watch --tickers NVDA,MSFT --members pelosi,khanna \
+                         --interval 3600
+
+Watch mode stores everything it has seen in trades.db (SQLite, next to
+this file), so a trade only alerts once. First run seeds the DB silently
+unless you pass --alert-on-first-run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+API_BASE = "https://www.bargo.ai/free-apis/congress/v1"
+DB_PATH = Path(__file__).with_name("trades.db")
+USER_AGENT = "politician-stock-tracker/1.0 (personal use)"
+
+
+# ---------------------------------------------------------------- API ---
+
+def api_get(path: str, **params) -> dict:
+    params = {k: v for k, v in params.items() if v is not None}
+    url = f"{API_BASE}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                               "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            sys.exit("Rate limited by the free API (keyless: ~30 req/day). "
+                     "Wait, or get a free Bargo key to raise the limit.")
+        sys.exit(f"API error {e.code} for {url}: {e.reason}")
+    except urllib.error.URLError as e:
+        sys.exit(f"Network error reaching the API: {e.reason}")
+
+
+def fetch_trades(ticker=None, member=None, chamber=None, type_=None,
+                 from_date=None, to_date=None, limit=25, page=0) -> list[dict]:
+    """Global feed, or a single-ticker feed when ticker is given."""
+    if ticker:
+        data = api_get(f"/trades/{ticker.upper()}",
+                       limit=min(limit, 100), page=page,
+                       **{"from": from_date, "to": to_date})
+    else:
+        data = api_get("/trades", limit=min(limit, 100), page=page,
+                       member=member, chamber=chamber, type=type_,
+                       **{"from": from_date, "to": to_date})
+    trades = data.get("trades", [])
+    # Normalize: the feed calls buys "purchase" in some rows, "buy" in others.
+    for t in trades:
+        if t.get("type") == "purchase":
+            t["type"] = "buy"
+    # The global endpoint already filters server-side; the ticker endpoint
+    # does not take member/type, so apply any extra filters locally.
+    if ticker:
+        trades = [t for t in trades
+                  if (not member or member.lower() in t["member"].lower()
+                      or member.lower() == t.get("member_slug", ""))
+                  and (not chamber or t.get("chamber") == chamber)
+                  and (not type_ or t.get("type") == type_)]
+    # Drop exact duplicate rows the upstream feed sometimes repeats.
+    seen, unique = set(), []
+    for t in trades:
+        tid = trade_id(t)
+        if tid not in seen:
+            seen.add(tid)
+            unique.append(t)
+    return unique
+
+
+# -------------------------------------------------------------- storage ---
+
+def trade_id(t: dict) -> str:
+    key = "|".join(str(t.get(k, "")) for k in
+                   ("member_slug", "ticker", "type", "transaction_date",
+                    "disclosure_date", "amount_low", "amount_high"))
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def open_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id TEXT PRIMARY KEY, member TEXT, member_slug TEXT,
+            chamber TEXT, state TEXT, ticker TEXT, asset TEXT,
+            type TEXT, amount_low INTEGER, amount_high INTEGER,
+            amount_range TEXT, transaction_date TEXT,
+            disclosure_date TEXT, est_price REAL, perf_pct REAL,
+            first_seen TEXT DEFAULT (datetime('now'))
+        )""")
+    return conn
+
+
+def store_new(trades: list[dict]) -> list[dict]:
+    """Insert trades; return only the ones not already in the DB."""
+    conn, new = open_db(), []
+    for t in trades:
+        tid = trade_id(t)
+        cur = conn.execute("INSERT OR IGNORE INTO trades "
+                           "(id, member, member_slug, chamber, state, ticker,"
+                           " asset, type, amount_low, amount_high,"
+                           " amount_range, transaction_date, disclosure_date,"
+                           " est_price, perf_pct) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (tid, t.get("member"), t.get("member_slug"),
+                            t.get("chamber"), t.get("state"), t.get("ticker"),
+                            t.get("asset"), t.get("type"), t.get("amount_low"),
+                            t.get("amount_high"), t.get("amount_range"),
+                            t.get("transaction_date"),
+                            t.get("disclosure_date"), t.get("est_price"),
+                            t.get("perf_pct")))
+        if cur.rowcount:
+            new.append(t)
+    conn.commit(), conn.close()
+    return new
+
+
+# -------------------------------------------------------------- display ---
+
+def lag_days(t: dict) -> str:
+    try:
+        from datetime import date
+        tx = date.fromisoformat(t["transaction_date"])
+        dx = date.fromisoformat(t["disclosure_date"])
+        return f"{(dx - tx).days}d lag"
+    except Exception:
+        return ""
+
+
+def print_trades(trades: list[dict]) -> None:
+    if not trades:
+        print("No trades matched.")
+        return
+    for t in trades:
+        perf = t.get("perf_pct")
+        perf_s = f"  since: {perf:+.1f}%" if isinstance(perf, (int, float)) else ""
+        print(f"{t['disclosure_date']}  {t['member']:<24} "
+              f"{t.get('chamber',''):<6} {t.get('state',''):<5} "
+              f"{t['type'].upper():<4} {t['ticker']:<6} "
+              f"{t.get('amount_range',''):<22} "
+              f"traded {t['transaction_date']} ({lag_days(t)}){perf_s}")
+        if t.get("asset"):
+            print(f"{'':>13}{t['asset']}")
+    print(f"\n{len(trades)} trade(s). Data: Bargo Congress API "
+          f"(official House/Senate STOCK Act filings).")
+
+
+def write_csv(trades: list[dict], path: str) -> None:
+    fields = ["member", "member_slug", "chamber", "state", "ticker", "asset",
+              "type", "amount_range", "amount_low", "amount_high",
+              "transaction_date", "disclosure_date", "est_price", "perf_pct"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(trades)
+    print(f"Wrote {len(trades)} rows to {path}")
+
+
+def passes(t: dict, min_amount, tickers, members) -> bool:
+    if min_amount and (t.get("amount_high") or 0) < min_amount:
+        return False
+    if tickers and t.get("ticker") not in tickers:
+        return False
+    if members and not any(m in t["member"].lower()
+                            or m == t.get("member_slug", "") for m in members):
+        return False
+    return True
+
+
+# -------------------------------------------------------------- commands --
+
+def cmd_latest(args):
+    trades = fetch_trades(chamber=args.chamber, type_=args.type,
+                          limit=args.limit)
+    trades = [t for t in trades if passes(t, args.min_amount, None, None)]
+    print_trades(trades)
+    if args.csv:
+        write_csv(trades, args.csv)
+    if args.save:
+        store_new(trades)
+
+
+def cmd_ticker(args):
+    trades = fetch_trades(ticker=args.symbol, chamber=args.chamber,
+                          type_=args.type, limit=args.limit)
+    trades = [t for t in trades if passes(t, args.min_amount, None, None)]
+    print(f"Recent congressional trades in {args.symbol.upper()}:\n")
+    print_trades(trades)
+    if args.csv:
+        write_csv(trades, args.csv)
+
+
+def cmd_member(args):
+    data = api_get("/members")
+    needle = args.name.lower()
+    matches = [m for m in data.get("members", [])
+               if needle in m["member"].lower()
+               or needle == m.get("member_slug", "")]
+    if not matches:
+        sys.exit(f"No member matching '{args.name}' in the last ~3 months. "
+                 "Try: python3 tracker.py members")
+    for m in matches:
+        print(f"\n{m['member']} ({m['chamber']}, {m.get('state','')}) - "
+              f"{m['trades']} trades, {m['buys']} buys / {m['sells']} sells, "
+              f"last trade {m['last_trade']}")
+        detail = api_get(f"/members/{m['member_slug']}")
+        print_trades(detail.get("trades", [])[: args.limit])
+
+
+def cmd_members(args):
+    data = api_get("/members")
+    members = data.get("members", [])[: args.limit]
+    print(f"Most active members, last ~3 months:\n")
+    for m in members:
+        print(f"{m['member']:<26} {m['chamber']:<7} {m.get('state',''):<5} "
+              f"{m['trades']:>3} trades  ({m['buys']} buy / {m['sells']} sell)"
+              f"  last {m['last_trade']}")
+    print("\nData: Bargo Congress API.")
+
+
+def cmd_watch(args):
+    tickers = ({s.strip().upper() for s in args.tickers.split(",")}
+               if args.tickers else None)
+    members = ({s.strip().lower() for s in args.members.split(",")}
+               if args.members else None)
+    print(f"Watching every {args.interval}s. Ctrl+C to stop. "
+          f"DB: {DB_PATH}")
+    first = True
+    while True:
+        try:
+            trades = fetch_trades(limit=100)
+            trades = [t for t in trades
+                      if passes(t, args.min_amount, tickers, members)]
+            new = store_new(trades)
+            if new and (not first or args.alert_on_first_run):
+                print(f"\n*** {len(new)} NEW trade(s) "
+                      f"{time.strftime('%Y-%m-%d %H:%M:%S')} ***")
+                print_trades(new)
+                # Plug a real notifier here if you want one, e.g.:
+                # send an email / webhook / ntfy.sh POST for each new trade.
+            elif first:
+                print(f"Seeded {len(trades)} existing trades; "
+                      "only new disclosures will alert from now on.")
+            first = False
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            return
+
+
+# ------------------------------------------------------------------ CLI ---
+
+def main():
+    p = argparse.ArgumentParser(description="Track politicians' disclosed "
+                                            "stock trades (STOCK Act).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        sp.add_argument("--limit", type=int, default=25)
+        sp.add_argument("--chamber", choices=["house", "senate"])
+        sp.add_argument("--type", choices=["buy", "sale"], dest="type")
+        sp.add_argument("--min-amount", type=int,
+                        help="Only trades whose range tops out >= this $")
+        sp.add_argument("--csv", help="Also write results to this CSV file")
+
+    sp = sub.add_parser("latest", help="Newest disclosed trades")
+    common(sp)
+    sp.add_argument("--save", action="store_true",
+                    help="Also store results in trades.db")
+    sp.set_defaults(fn=cmd_latest)
+
+    sp = sub.add_parser("ticker", help="Trades in one stock")
+    sp.add_argument("symbol", help="e.g. NVDA")
+    common(sp)
+    sp.set_defaults(fn=cmd_ticker)
+
+    sp = sub.add_parser("member", help="One politician's recent trades")
+    sp.add_argument("--name", required=True,
+                    help="Name fragment or slug, e.g. pelosi")
+    sp.add_argument("--limit", type=int, default=10)
+    sp.set_defaults(fn=cmd_member)
+
+    sp = sub.add_parser("members", help="Most active members")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.set_defaults(fn=cmd_members)
+
+    sp = sub.add_parser("watch", help="Poll and alert on new disclosures")
+    sp.add_argument("--tickers", help="Comma list, e.g. NVDA,MSFT")
+    sp.add_argument("--members", help="Comma list of names/slugs")
+    sp.add_argument("--min-amount", type=int)
+    sp.add_argument("--interval", type=int, default=3600,
+                    help="Seconds between polls (default 3600; mind the "
+                         "free API's ~30 requests/day keyless limit)")
+    sp.add_argument("--alert-on-first-run", action="store_true")
+    sp.set_defaults(fn=cmd_watch)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
