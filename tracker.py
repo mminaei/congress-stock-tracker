@@ -262,15 +262,26 @@ def cmd_ticker(args):
         write_csv(trades, args.csv)
 
 
+def _word_match(tok: str, word: str) -> bool:
+    if tok == word:
+        return True
+    # A typed short form may be a prefix of a listed word ("ro" for
+    # "rohit"), but never the reverse and never substring matching:
+    # the bare initial "h" in "Thomas H. Kean Jr" substring-matched
+    # the needle "khanna" and pulled in the wrong member, and
+    # "johnson" prefix-matched the first name "John" (Boozman).
+    return len(tok) >= 2 and word.startswith(tok)
+
+
 def member_matches(needle: str, m: dict) -> bool:
     """Match a typed name against a members-list entry. The list calls
     him 'Ro Khanna' while users type 'Rohit Khanna' (slug
     rohit-khanna), so compare word by word over name + slug words."""
-    words = (m["member"].lower().replace("-", " ") + " " +
-             m.get("member_slug", "").replace("-", " ")).split()
-    toks = needle.lower().replace("-", " ").split()
+    words = (m["member"].lower().replace("-", " ").replace(".", " ")
+             + " " + m.get("member_slug", "").replace("-", " ")).split()
+    toks = needle.lower().replace("-", " ").replace(".", " ").split()
     return bool(toks) and all(
-        any(tok in w or w in tok for w in words) for tok in toks)
+        any(_word_match(tok, w) for w in words) for tok in toks)
 
 
 def cmd_member(args):
