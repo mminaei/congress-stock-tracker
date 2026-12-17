@@ -18,7 +18,10 @@ Setup (2 minutes):
 Commands:
   /latest [n]          Newest disclosed trades (default 10, max 25)
   /ticker NVDA         Recent congressional trades in one stock
-  /member pelosi       One politician's recent trades (name or slug)
+  /member pelosi       One politician's recent trades (name or slug);
+                       House members also get an options section
+  /options pelosi      One politician's options trades with call/put,
+                       strike and expiry (House PTR filings)
   /members             Most active members, last ~3 months
   /watch NVDA          Add a ticker to YOUR watchlist
   /watch pelosi        Add a politician to YOUR watchlist (name fragment)
@@ -69,7 +72,9 @@ HELP = """<b>Congress Trade Tracker</b>
 <b>Look up</b>
 /latest [n] - newest disclosed trades
 /ticker NVDA - trades in one stock
-/member pelosi - one politician's trades
+/member pelosi - one politician's trades (stocks, then options)
+/options pelosi - one politician's options trades: call or put,
+strike and expiry, parsed from their official House PTR filings
 /members - most active members
 
 <b>Your watchlist</b>
@@ -94,6 +99,8 @@ PROMPTS = {
                "(or /cancel)",
     "/member": "Which politician? Send a name, like Pelosi or "
                "Ro Khanna.\n(or /cancel)",
+    "/options": "Options for which politician? Send a name, like "
+                "Pelosi or Gottheimer.\n(or /cancel)",
     "/watch": "What should I watch? Send a ticker like NVDA, or a "
               "politician's name like Pelosi.\n(or /cancel)",
     "/unwatch": "Remove what? Send a ticker or a politician's name "
@@ -204,6 +211,46 @@ def fmt_trades(trades, title: str) -> str:
     return f"<b>{esc(title)}</b>\n\n{body}"
 
 
+def fmt_option(o: dict) -> str:
+    emoji = "🟢" if o.get("type") == "buy" else "🔴"
+    otype = (o.get("option_type") or "?").upper()
+    return (f"{emoji} <b>{esc(o.get('type','').upper())} "
+            f"{esc(o.get('ticker'))} {esc(otype)} "
+            f"{esc(tracker._fmt_strike(o.get('strike')))}</b>"
+            f" · exp {esc(o.get('expiry') or 'n/a')}\n"
+            f"{esc(o.get('amount_range'))}\n"
+            f"Traded {esc(o.get('transaction_date'))} · disclosed "
+            f"{esc(o.get('disclosure_date'))} ({tracker.lag_days(o)})")
+
+
+def fmt_options(options, title: str) -> str:
+    if not options:
+        return f"<b>{esc(title)}</b>\n\nNo options trades found in " \
+               "the recent PTR filings."
+    body = "\n\n".join(fmt_option(o) for o in options)
+    return (f"<b>{esc(title)}</b>\n\n{body}\n\n"
+            "Options detail comes from the official House PTR "
+            "filings; the regular trade feed carries stocks only.")
+
+
+def member_options_section(m: dict) -> str | None:
+    """Options block for /member. House members only; any failure
+    returns None so a PTR problem never breaks the stock answer."""
+    if m.get("chamber") != "house":
+        return None
+    try:
+        _, options, _ = tracker.fetch_options(m["member"],
+                                              max_filings=4)
+    except Exception:
+        return None
+    if not options:
+        return None
+    return fmt_options(options[:8],
+                       f"Options trades - {m['member']}") + (
+        f"\n\n(+{len(options) - 8} more in /options)"
+        if len(options) > 8 else "")
+
+
 def matches(t: dict, cfg: dict) -> bool:
     if cfg.get("min_amount") and (t.get("amount_high") or 0) < cfg["min_amount"]:
         return False
@@ -295,6 +342,28 @@ def handle(state: dict, chat_id, text: str) -> None:
                         f"{m['member']} ({m['chamber']}, {m.get('state','')})"
                         f" - {m['trades']} trades, {m['buys']} buy / "
                         f"{m['sells']} sell"))
+                    section = member_options_section(m)
+                    if section:
+                        send(chat_id, section)
+
+        elif cmd == "/options":
+            if not arg:
+                send(chat_id, "Usage: /options pelosi")
+            else:
+                m, options, note = tracker.fetch_options(arg)
+                if m is None:
+                    send(chat_id, f"No member matching '{esc(arg)}'. "
+                                  "Try /members")
+                elif note == "senate":
+                    send(chat_id, f"{esc(m['member'])} is a senator. "
+                                  "Options detail is parsed from House "
+                                  "PTR filings; Senate eFD filings are "
+                                  "not covered yet.")
+                else:
+                    send(chat_id, fmt_options(
+                        options[:12],
+                        f"Options trades - {m['member']} "
+                        f"({m['chamber']}, {m.get('state','')})"))
 
         elif cmd == "/members":
             data = tracker.api_get("/members")
@@ -416,10 +485,14 @@ def main() -> None:
         selftest()
         return
     if not TOKEN:
-        sys.exit("No token found. Create a bot with @BotFather in "
-                 "Telegram, then put the token in a .env file next to "
-                 "this script (see .env.example) or export "
-                 "TELEGRAM_BOT_TOKEN. Do not paste it into chat or code.")
+        try:
+            tg("getMe")   # probe: is the secure Telegram connection live?
+            print("No local token; using the secure Telegram connection.")
+        except Exception:
+            sys.exit("No token found. Create a bot with @BotFather in "
+                     "Telegram, then put the token in a .env file next to "
+                     "this script (see .env.example) or export "
+                     "TELEGRAM_BOT_TOKEN. Do not paste it into chat or code.")
     me = tg("getMe")
     print(f"Bot @{me['username']} running. Ctrl+C to stop.")
     tg("setMyCommands", commands=[
@@ -427,6 +500,8 @@ def main() -> None:
             ("latest", "Newest disclosed trades"),
             ("ticker", "Trades in one stock: tap, then type a symbol"),
             ("member", "One politician's trades: tap, then type a name"),
+            ("options", "One politician's options trades (call/put, "
+                        "strike, expiry)"),
             ("members", "Most active members"),
             ("watch", "Watch a ticker or politician"),
             ("unwatch", "Remove from watchlist"),

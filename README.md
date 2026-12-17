@@ -30,11 +30,21 @@ python3 tracker.py ticker NVDA               # everyone trading NVDA
 python3 tracker.py ticker NVDA --type buy
 python3 tracker.py members                   # most active members
 python3 tracker.py member --name pelosi      # one politician
+python3 tracker.py options --name gottheimer # their options trades:
+                                             # call/put, strike, expiry
 
 # Poll hourly and print only NEW disclosures (stored in a local
 # SQLite database, trades.db, so each trade is shown once)
 python3 tracker.py watch --tickers NVDA,MSFT --members pelosi,khanna
 ```
+
+Options note: the Bargo feed carries stock trades only. The
+`options` command (and the bot's /options) parses the member's
+official House Periodic Transaction Report PDFs from the House
+Clerk, which is where call/put, strike and expiry are disclosed.
+That needs poppler's `pdftotext` on the machine (the PDFs use a
+custom font encoding). Senate eFD filings are not parsed yet, so
+options coverage is House members only.
 
 ## Telegram bot
 
@@ -63,7 +73,8 @@ stops a prompt.
 | --- | --- |
 | /latest [n] | Newest disclosed trades |
 | /ticker NVDA | Recent congressional trades in one stock |
-| /member pelosi | One politician's recent trades |
+| /member pelosi | One politician's recent trades; House members also get an options section |
+| /options pelosi | One politician's options trades: call/put, strike, expiry |
 | /members | Most active members, last 3 months |
 | /watch NVDA or /watch pelosi | Add a ticker or politician to your watchlist |
 | /unwatch NVDA | Remove it from your watchlist |

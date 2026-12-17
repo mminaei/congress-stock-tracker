@@ -25,6 +25,11 @@ Usage:
   python3 tracker.py ticker NVDA --type buy
   python3 tracker.py member --name pelosi   # slug or part of a name
   python3 tracker.py members                # most active members (3 mo)
+  python3 tracker.py options --name gottheimer
+      # options trades (call/put, strike, expiry) parsed from the
+      # member's official House PTR PDFs; needs poppler's pdftotext.
+      # The Bargo feed carries stock trades only, and Senate eFD
+      # filings are not parsed yet, so this is House members only.
   python3 tracker.py latest --min-amount 50000 --csv trades.csv
   python3 tracker.py watch                  # poll, alert only on NEW trades
   python3 tracker.py watch --tickers NVDA,MSFT --members pelosi,khanna \
@@ -40,12 +45,19 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
 import urllib.request
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 API_BASE = "https://www.bargo.ai/free-apis/congress/v1"
@@ -340,6 +352,276 @@ def cmd_watch(args):
             return
 
 
+# ------------------------------------------------- House PTR options ---
+# The Bargo feed carries stock trades only. Options detail (call or
+# put, strike, expiry) exists only in the official filings, so for
+# House members we download their Periodic Transaction Report PDFs
+# from the House Clerk and parse the [OP] rows. Parsing needs
+# poppler's pdftotext (the PDFs use a custom font encoding that the
+# standard library cannot decode). Senate eFD reports are not parsed
+# yet, so options are House only for now.
+
+HOUSE_FD_BASE = "https://disclosures-clerk.house.gov/public_disc"
+PTR_CACHE = Path.home() / ".cache" / "congress-stock-tracker" / "ptr"
+INDEX_TTL = timedelta(hours=12)
+
+_TXN_ROW = re.compile(
+    r"\b([PS])\s+(\d{2}/\d{2}/\d{4})\s+(\d{2}/\d{2}/\d{4})\s+"
+    r"(\$[\d,]+)(?:\s*-\s*(\$[\d,]+))?\s*(-)?\s*$")
+_TICKER_ROW = re.compile(r"\(([A-Z]{1,6})\)\s*\[(ST|OP)\]")
+_OPT_SPEC = re.compile(
+    r"(Call|Put)\s+options?;\s*Strike price \$([\d,]+(?:\.\d+)?);\s*"
+    r"Expires (\d{1,2}/\d{1,2}/\d{4})", re.I)
+_MONEY = re.compile(r"\$([\d,]+)")
+
+
+def _fetch_bytes(url: str) -> bytes:
+    """Download bytes with the same retry + curl fallback as api_get."""
+    last_err = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read()
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    try:
+        out = subprocess.run(
+            ["curl", "-fsS", "-A", USER_AGENT, url],
+            capture_output=True, timeout=90, check=True)
+        return out.stdout
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        last_err = e
+    raise RuntimeError(f"download failed for {url}: {last_err}")
+
+
+def _house_index(year: int) -> list[dict]:
+    """The Clerk's yearly filing index (cached ~12h): one entry per
+    filing with member name, filing type and DocID. Type 'P' = PTR."""
+    PTR_CACHE.mkdir(parents=True, exist_ok=True)
+    xml_path = PTR_CACHE / f"{year}FD.xml"
+    fresh = (xml_path.exists()
+             and datetime.now() - datetime.fromtimestamp(
+                 xml_path.stat().st_mtime) < INDEX_TTL)
+    if not fresh:
+        raw = _fetch_bytes(f"{HOUSE_FD_BASE}/financial-pdfs/{year}FD.zip")
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            name = next(n for n in z.namelist() if n.endswith(".xml"))
+            xml_path.write_bytes(z.read(name))
+    root = ET.fromstring(xml_path.read_bytes())
+    out = []
+    for mem in root.iter("Member"):
+        def txt(tag):
+            el = mem.find(tag)
+            return (el.text or "").strip() if el is not None else ""
+        try:
+            filed = datetime.strptime(txt("FilingDate"),
+                                      "%m/%d/%Y").date().isoformat()
+        except ValueError:
+            continue
+        out.append({"last": txt("Last"), "first": txt("First"),
+                    "type": txt("FilingType"), "state": txt("StateDst"),
+                    "filed": filed, "docid": txt("DocID")})
+    return out
+
+
+def _split_name(full: str) -> tuple[str, str]:
+    toks = [t for t in re.split(r"[\s.]+", full) if t]
+    suffixes = {"jr", "sr", "ii", "iii", "iv", "md", "dds", "esq"}
+    while toks and toks[-1].lower() in suffixes:
+        toks.pop()
+    if len(toks) < 2:
+        return (toks[0] if toks else ""), ""
+    return toks[0], toks[-1]
+
+
+def _find_ptrs(first: str, last: str, years: list[int]) -> list[dict]:
+    ptrs = []
+    for year in years:
+        try:
+            index = _house_index(year)
+        except Exception:
+            continue
+        for e in index:
+            if e["type"] != "P":
+                continue
+            if e["last"].lower() != last.lower():
+                continue
+            if e["first"] and first and not (
+                    e["first"].lower().startswith(first.lower())
+                    or first.lower().startswith(e["first"].lower())):
+                continue
+            e = dict(e, year=year)
+            ptrs.append(e)
+    ptrs.sort(key=lambda e: e["filed"], reverse=True)
+    return ptrs
+
+
+def _pdf_layout_text(pdf: bytes) -> str:
+    exe = shutil.which("pdftotext")
+    if not exe:
+        raise RuntimeError(
+            "pdftotext not found (poppler-utils); it is required to "
+            "parse House PTR PDFs for options data")
+    proc = subprocess.run([exe, "-layout", "-", "-"], input=pdf,
+                          capture_output=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError("pdftotext failed on a PTR PDF")
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def _mdy_to_iso(s: str) -> str:
+    for fmt in ("%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f"unrecognized date: {s}")
+
+
+def _fmt_strike(x) -> str:
+    if x is None:
+        return "n/a"
+    return f"${x:,.0f}" if float(x) == int(float(x)) else f"${x:,.2f}"
+
+
+def parse_ptr_options(text: str, member: str, filed: str,
+                      docid: str) -> list[dict]:
+    """Pull the [OP] transactions out of one PTR's layout text. Each
+    transaction row carries type, dates and the low end of the amount;
+    the ticker line and description lines follow in the same block."""
+    lines = text.splitlines()
+    rows, i = [], 0
+    while i < len(lines):
+        m = _TXN_ROW.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        head = lines[i][:m.start()].strip()
+        head = re.sub(r"^(JT|SP|DC)\s+", "", head)
+        block = []
+        j = i + 1
+        while j < len(lines) and not _TXN_ROW.search(lines[j]):
+            block.append(lines[j])
+            j += 1
+        joined = "\n".join(block)
+        tm = _TICKER_ROW.search(joined)
+        if tm and tm.group(2) == "OP":
+            low = int(m.group(4).replace("$", "").replace(",", ""))
+            high = None
+            if m.group(5):  # full range on the transaction line itself
+                high = int(m.group(5).replace("$", "").replace(",", ""))
+            elif m.group(6):  # amount wrapped: high end sits in the block
+                hm = _MONEY.search(joined)
+                if hm:
+                    high = int(hm.group(1).replace(",", ""))
+            spec = _OPT_SPEC.search(joined)
+            otype = strike = expiry = None
+            if spec:
+                otype = spec.group(1).lower()
+                strike = float(spec.group(2).replace(",", ""))
+                expiry = _mdy_to_iso(spec.group(3))
+            else:  # looser fallback for differently worded filings
+                cm = re.search(r"\b(call|put)\b", joined, re.I)
+                sm = re.search(r"strike[^$\d]*\$?\s*([\d,]+(?:\.\d+)?)",
+                               joined, re.I)
+                em = re.search(r"expir\w*[^0-9]*(\d{1,2}/\d{1,2}/\d{2,4})",
+                               joined, re.I)
+                if cm:
+                    otype = cm.group(1).lower()
+                if sm:
+                    strike = float(sm.group(1).replace(",", ""))
+                if em:
+                    expiry = _mdy_to_iso(em.group(1))
+            asset_tail = joined[:tm.start()].strip().splitlines()
+            asset = (head + " " + (asset_tail[-1].strip()
+                     if asset_tail else "")).strip()
+            rows.append({
+                "member": member, "ticker": tm.group(1), "asset": asset,
+                "type": "buy" if m.group(1) == "P" else "sale",
+                "amount_low": low, "amount_high": high,
+                "amount_range": (f"${low:,} - ${high:,}" if high
+                                 else f"${low:,}"),
+                "transaction_date": _mdy_to_iso(m.group(2)),
+                "disclosure_date": filed,
+                "option_type": otype, "strike": strike,
+                "expiry": expiry, "filing_id": docid,
+                "source": "house_ptr"})
+        i = j
+    return rows
+
+
+def fetch_options(name: str, max_filings: int = 6):
+    """Resolve a member and return (member_entry, options, note).
+    note is 'senate' when the member is a senator (not covered yet)
+    or an error string; options are newest transaction first."""
+    data = api_get("/members")
+    matches = [m for m in data.get("members", [])
+               if member_matches(name, m)]
+    if not matches:
+        return None, [], f"No member matching '{name}'"
+    m = matches[0]
+    if m.get("chamber") == "senate":
+        return m, [], "senate"
+    first, last = _split_name(m["member"])
+    today = date.today()
+    ptrs = _find_ptrs(first, last, [today.year, today.year - 1])
+    options = []
+    for ptr in ptrs[:max_filings]:
+        # Bump the version suffix when the parser changes, so stale
+        # cached parses are not reused.
+        cache = PTR_CACHE / f"{ptr['docid']}.v2.json"
+        if cache.exists():
+            rows = json.loads(cache.read_text())
+        else:
+            pdf = _fetch_bytes(
+                f"{HOUSE_FD_BASE}/ptr-pdfs/{ptr['year']}/{ptr['docid']}.pdf")
+            rows = parse_ptr_options(_pdf_layout_text(pdf), m["member"],
+                                     ptr["filed"], ptr["docid"])
+            cache.write_text(json.dumps(rows))
+        options.extend(rows)
+    options.sort(key=lambda o: (o["transaction_date"],
+                                o["disclosure_date"]), reverse=True)
+    return m, options, None
+
+
+def print_options(options: list[dict]) -> None:
+    if not options:
+        print("No options trades found in the recent PTR filings.")
+        return
+    for o in options:
+        print(f"{o['disclosure_date']}  {o['member']:<24} "
+              f"{o['type'].upper():<4} {o['ticker']:<6} "
+              f"{(o.get('option_type') or '?').upper():<4} "
+              f"{_fmt_strike(o.get('strike')):>8} "
+              f"exp {o.get('expiry') or 'n/a'}  "
+              f"{o.get('amount_range',''):<22} "
+              f"traded {o['transaction_date']} ({lag_days(o)})")
+    print(f"\n{len(options)} options trade(s). Data: House Clerk PTR "
+          f"filings (official). Options are not in the Bargo feed.")
+
+
+def cmd_options(args):
+    try:
+        m, options, note = fetch_options(args.name,
+                                         max_filings=args.filings)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    if m is None:
+        sys.exit(f"{note}. Try: python3 tracker.py members")
+    print(f"\n{m['member']} ({m['chamber']}, {m.get('state','')}) - "
+          f"options trades from House PTR filings")
+    if note == "senate":
+        print("Options detail is parsed from House PTR PDFs; Senate "
+              "eFD filings are not covered yet.")
+        return
+    print_options(options[: args.limit])
+
+
 # ------------------------------------------------------------------ CLI ---
 
 def main():
@@ -375,6 +657,16 @@ def main():
     sp = sub.add_parser("members", help="Most active members")
     sp.add_argument("--limit", type=int, default=20)
     sp.set_defaults(fn=cmd_members)
+
+    sp = sub.add_parser("options", help="A House member's options trades "
+                                        "(call/put, strike, expiry) from "
+                                        "their official PTR filings")
+    sp.add_argument("--name", required=True,
+                    help="Name fragment or slug, e.g. gottheimer")
+    sp.add_argument("--limit", type=int, default=25)
+    sp.add_argument("--filings", type=int, default=6,
+                    help="How many recent PTR filings to parse")
+    sp.set_defaults(fn=cmd_options)
 
     sp = sub.add_parser("watch", help="Poll and alert on new disclosures")
     sp.add_argument("--tickers", help="Comma list, e.g. NVDA,MSFT")
